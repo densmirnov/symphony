@@ -43,6 +43,8 @@ defmodule SymphonyElixir.Config do
   @default_observability_enabled true
   @default_observability_refresh_ms 1_000
   @default_observability_render_interval_ms 16
+  @default_state_enabled false
+  @default_state_path nil
   @default_server_host "127.0.0.1"
   @workflow_options_schema NimbleOptions.new!(
                              tracker: [
@@ -146,6 +148,14 @@ defmodule SymphonyElixir.Config do
                                    type: :integer,
                                    default: @default_observability_render_interval_ms
                                  ]
+                               ]
+                             ],
+                             state: [
+                               type: :map,
+                               default: %{},
+                               keys: [
+                                 enabled: [type: :boolean, default: @default_state_enabled],
+                                 path: [type: {:or, [:string, nil]}, default: @default_state_path]
                                ]
                              ],
                              server: [
@@ -345,6 +355,20 @@ defmodule SymphonyElixir.Config do
     get_in(validated_workflow_options(), [:observability, :render_interval_ms])
   end
 
+  @spec state_enabled?() :: boolean()
+  def state_enabled? do
+    get_in(validated_workflow_options(), [:state, :enabled])
+  end
+
+  @spec state_path() :: Path.t()
+  def state_path do
+    default_state_path = Path.join(workspace_root(), ".symphony_state.json")
+
+    validated_workflow_options()
+    |> get_in([:state, :path])
+    |> resolve_path_value(default_state_path)
+  end
+
   @spec server_port() :: non_neg_integer() | nil
   def server_port do
     case Application.get_env(:symphony_elixir, :server_port_override) do
@@ -453,6 +477,7 @@ defmodule SymphonyElixir.Config do
       codex: extract_codex_options(section_map(config, "codex")),
       hooks: extract_hooks_options(section_map(config, "hooks")),
       observability: extract_observability_options(section_map(config, "observability")),
+      state: extract_state_options(section_map(config, "state")),
       server: extract_server_options(section_map(config, "server"))
     }
   end
@@ -510,6 +535,12 @@ defmodule SymphonyElixir.Config do
     |> put_if_present(:dashboard_enabled, boolean_value(Map.get(section, "dashboard_enabled")))
     |> put_if_present(:refresh_ms, integer_value(Map.get(section, "refresh_ms")))
     |> put_if_present(:render_interval_ms, integer_value(Map.get(section, "render_interval_ms")))
+  end
+
+  defp extract_state_options(section) do
+    %{}
+    |> put_if_present(:enabled, boolean_value(Map.get(section, "enabled")))
+    |> put_if_present(:path, binary_value(Map.get(section, "path")))
   end
 
   defp extract_server_options(section) do

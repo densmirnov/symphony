@@ -34,6 +34,12 @@ codex:
   thread_sandbox: workspace-write
   turn_sandbox_policy:
     type: workspaceWrite
+state:
+  # Persists retry queue and aggregate codex totals across process restarts.
+  # In-flight workers/sessions are not resumed after restart.
+  enabled: false
+  # Optional. null uses "<workspace.root>/.symphony_state.json".
+  path: null
 ---
 
 You are working on a Linear ticket `{{ issue.identifier }}`
