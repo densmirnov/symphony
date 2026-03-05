@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, Config, StateStore, StatusDashboard, Tracker, Workspace}
   alias SymphonyElixir.Linear.Issue
 
   @continuation_retry_delay_ms 1_000
@@ -31,6 +31,8 @@ defmodule SymphonyElixir.Orchestrator do
       :max_concurrent_agents,
       :next_poll_due_at_ms,
       :poll_check_in_progress,
+      :state_persistence_enabled,
+      :state_path,
       running: %{},
       completed: MapSet.new(),
       claimed: MapSet.new(),
@@ -49,15 +51,27 @@ defmodule SymphonyElixir.Orchestrator do
   @impl true
   def init(_opts) do
     now_ms = System.monotonic_time(:millisecond)
+    state_persistence_enabled = Config.state_enabled?()
+
+    state_path =
+      if state_persistence_enabled do
+        Config.state_path()
+      else
+        nil
+      end
 
     state = %State{
       poll_interval_ms: Config.poll_interval_ms(),
       max_concurrent_agents: Config.max_concurrent_agents(),
       next_poll_due_at_ms: now_ms,
       poll_check_in_progress: false,
+      state_persistence_enabled: state_persistence_enabled,
+      state_path: state_path,
       codex_totals: @empty_codex_totals,
       codex_rate_limits: nil
     }
+
+    state = maybe_restore_persisted_state(state)
 
     run_terminal_workspace_cleanup()
     :ok = schedule_tick(0)
@@ -168,6 +182,124 @@ defmodule SymphonyElixir.Orchestrator do
   def handle_info(msg, state) do
     Logger.debug("Orchestrator ignored message: #{inspect(msg)}")
     {:noreply, state}
+  end
+
+  defp maybe_restore_persisted_state(%State{} = state) do
+    if state.state_persistence_enabled do
+      path = state.state_path
+
+      case StateStore.load(path) do
+        :missing ->
+          state
+
+        {:ok, persisted_payload} ->
+          state =
+            state
+            |> restore_codex_totals(persisted_payload)
+            |> restore_retry_queue(persisted_payload)
+
+          Logger.info("Restored #{map_size(state.retry_attempts)} retry entries from persisted state path=#{path}")
+          state
+
+        {:error, reason} ->
+          Logger.warning("Failed to restore persisted state path=#{path} reason=#{inspect(reason)}")
+          state
+      end
+    else
+      state
+    end
+  end
+
+  defp restore_codex_totals(%State{} = state, persisted_payload) when is_map(persisted_payload) do
+    case map_value(persisted_payload, "codex_totals", :codex_totals) do
+      %{} = codex_totals ->
+        %{state | codex_totals: normalize_codex_totals(codex_totals)}
+
+      _ ->
+        state
+    end
+  end
+
+  defp restore_codex_totals(%State{} = state, _persisted_payload), do: state
+
+  defp restore_retry_queue(%State{} = state, persisted_payload) when is_map(persisted_payload) do
+    now_unix_ms = System.system_time(:millisecond)
+    now_monotonic_ms = System.monotonic_time(:millisecond)
+
+    case map_value(persisted_payload, "retry_attempts", :retry_attempts) do
+      retry_attempts when is_map(retry_attempts) ->
+        restored_retry_attempts =
+          Enum.reduce(retry_attempts, %{}, fn
+            {issue_id, retry_entry}, acc
+            when is_binary(issue_id) and is_map(retry_entry) ->
+              case build_restored_retry_entry(
+                     issue_id,
+                     retry_entry,
+                     now_unix_ms,
+                     now_monotonic_ms
+                   ) do
+                {:ok, restored_retry_entry} ->
+                  Map.put(acc, issue_id, restored_retry_entry)
+
+                :error ->
+                  acc
+              end
+
+            {_issue_id, _retry_entry}, acc ->
+              acc
+          end)
+
+        %{state | retry_attempts: restored_retry_attempts}
+
+      _ ->
+        state
+    end
+  end
+
+  defp restore_retry_queue(%State{} = state, _persisted_payload), do: state
+
+  defp build_restored_retry_entry(issue_id, retry_entry, now_unix_ms, now_monotonic_ms) do
+    due_at_unix_ms =
+      map_value(retry_entry, "due_at_unix_ms", :due_at_unix_ms) ||
+        map_value(retry_entry, "due_at_ms", :due_at_ms)
+
+    case parse_integer(due_at_unix_ms) do
+      due_at_unix_ms when is_integer(due_at_unix_ms) ->
+        delay_ms = max(0, due_at_unix_ms - now_unix_ms)
+        timer_ref = Process.send_after(self(), {:retry_issue, issue_id}, delay_ms)
+        due_at_ms = now_monotonic_ms + delay_ms
+
+        attempt =
+          case parse_integer(map_value(retry_entry, "attempt", :attempt)) do
+            attempt when is_integer(attempt) and attempt > 0 -> attempt
+            _ -> 1
+          end
+
+        identifier =
+          case map_value(retry_entry, "identifier", :identifier) do
+            identifier when is_binary(identifier) and identifier != "" -> identifier
+            _ -> issue_id
+          end
+
+        error =
+          case map_value(retry_entry, "error", :error) do
+            error when is_binary(error) and error != "" -> error
+            _ -> nil
+          end
+
+        {:ok,
+         %{
+           attempt: attempt,
+           timer_ref: timer_ref,
+           due_at_ms: due_at_ms,
+           due_at_unix_ms: due_at_unix_ms,
+           identifier: identifier,
+           error: error
+         }}
+
+      _ ->
+        :error
+    end
   end
 
   defp maybe_dispatch(%State{} = state) do
@@ -681,6 +813,7 @@ defmodule SymphonyElixir.Orchestrator do
     delay_ms = retry_delay(next_attempt, metadata)
     old_timer = Map.get(previous_retry, :timer_ref)
     due_at_ms = System.monotonic_time(:millisecond) + delay_ms
+    due_at_unix_ms = System.system_time(:millisecond) + delay_ms
     identifier = pick_retry_identifier(issue_id, previous_retry, metadata)
     error = pick_retry_error(previous_retry, metadata)
 
@@ -701,10 +834,12 @@ defmodule SymphonyElixir.Orchestrator do
             attempt: next_attempt,
             timer_ref: timer_ref,
             due_at_ms: due_at_ms,
+            due_at_unix_ms: due_at_unix_ms,
             identifier: identifier,
             error: error
           })
     }
+    |> persist_state()
   end
 
   defp pop_retry_attempt_state(%State{} = state, issue_id) do
@@ -715,7 +850,11 @@ defmodule SymphonyElixir.Orchestrator do
           error: Map.get(retry_entry, :error)
         }
 
-        {:ok, attempt, metadata, %{state | retry_attempts: Map.delete(state.retry_attempts, issue_id)}}
+        next_state =
+          %{state | retry_attempts: Map.delete(state.retry_attempts, issue_id)}
+          |> persist_state()
+
+        {:ok, attempt, metadata, next_state}
 
       _ ->
         :missing
@@ -1093,9 +1232,134 @@ defmodule SymphonyElixir.Orchestrator do
       )
 
     %{state | codex_totals: codex_totals}
+    |> persist_state()
   end
 
   defp record_session_completion_totals(state, _running_entry), do: state
+
+  defp persist_state(%State{} = state) do
+    if state.state_persistence_enabled do
+      path = state.state_path
+      payload = payload_from_state(state)
+
+      case StateStore.save(path, payload) do
+        :ok ->
+          state
+
+        {:error, reason} ->
+          Logger.warning("Failed to persist orchestrator state path=#{path} reason=#{inspect(reason)}")
+          state
+      end
+    else
+      state
+    end
+  end
+
+  defp payload_from_state(%State{} = state) do
+    %{
+      "schema_version" => 1,
+      "saved_at_ms" => System.system_time(:millisecond),
+      "retry_attempts" => retry_attempts_payload(state.retry_attempts),
+      "codex_totals" => codex_totals_payload(state.codex_totals)
+    }
+  end
+
+  defp retry_attempts_payload(retry_attempts) when is_map(retry_attempts) do
+    now_unix_ms = System.system_time(:millisecond)
+    now_monotonic_ms = System.monotonic_time(:millisecond)
+
+    Enum.reduce(retry_attempts, %{}, fn
+      {issue_id, retry_entry}, acc when is_binary(issue_id) and is_map(retry_entry) ->
+        Map.put(acc, issue_id, retry_entry_payload(retry_entry, now_unix_ms, now_monotonic_ms))
+
+      {_issue_id, _retry_entry}, acc ->
+        acc
+    end)
+  end
+
+  defp retry_attempts_payload(_retry_attempts), do: %{}
+
+  defp retry_entry_payload(retry_entry, now_unix_ms, now_monotonic_ms) do
+    due_at_unix_ms =
+      retry_due_at_unix_ms(retry_entry, now_unix_ms, now_monotonic_ms) || now_unix_ms
+
+    %{
+      "attempt" =>
+        case Map.get(retry_entry, :attempt) do
+          attempt when is_integer(attempt) and attempt > 0 -> attempt
+          _ -> 1
+        end,
+      "due_at_unix_ms" => due_at_unix_ms,
+      "identifier" => Map.get(retry_entry, :identifier),
+      "error" => Map.get(retry_entry, :error)
+    }
+  end
+
+  defp retry_due_at_unix_ms(retry_entry, now_unix_ms, now_monotonic_ms) do
+    case Map.get(retry_entry, :due_at_unix_ms) do
+      due_at_unix_ms when is_integer(due_at_unix_ms) ->
+        due_at_unix_ms
+
+      _ ->
+        case Map.get(retry_entry, :due_at_ms) do
+          due_at_ms when is_integer(due_at_ms) ->
+            now_unix_ms + max(0, due_at_ms - now_monotonic_ms)
+
+          _ ->
+            nil
+        end
+    end
+  end
+
+  defp codex_totals_payload(codex_totals) do
+    normalized = normalize_codex_totals(codex_totals)
+
+    %{
+      "input_tokens" => normalized.input_tokens,
+      "output_tokens" => normalized.output_tokens,
+      "total_tokens" => normalized.total_tokens,
+      "seconds_running" => normalized.seconds_running
+    }
+  end
+
+  defp normalize_codex_totals(codex_totals) when is_map(codex_totals) do
+    %{
+      input_tokens: non_negative_integer(map_value(codex_totals, "input_tokens", :input_tokens), 0),
+      output_tokens: non_negative_integer(map_value(codex_totals, "output_tokens", :output_tokens), 0),
+      total_tokens: non_negative_integer(map_value(codex_totals, "total_tokens", :total_tokens), 0),
+      seconds_running: non_negative_integer(map_value(codex_totals, "seconds_running", :seconds_running), 0)
+    }
+  end
+
+  defp normalize_codex_totals(_codex_totals), do: @empty_codex_totals
+
+  defp map_value(map, string_key, atom_key) when is_map(map) do
+    cond do
+      Map.has_key?(map, string_key) -> Map.get(map, string_key)
+      Map.has_key?(map, atom_key) -> Map.get(map, atom_key)
+      true -> nil
+    end
+  end
+
+  defp map_value(_map, _string_key, _atom_key), do: nil
+
+  defp parse_integer(value) when is_integer(value), do: value
+
+  defp parse_integer(value) when is_binary(value) do
+    case Integer.parse(String.trim(value)) do
+      {parsed, _rest} -> parsed
+      :error -> nil
+    end
+  end
+
+  defp parse_integer(_value), do: nil
+
+  defp non_negative_integer(value, default) do
+    case parse_integer(value) do
+      parsed when is_integer(parsed) and parsed >= 0 -> parsed
+      _ -> default
+    end
+  end
 
   defp refresh_runtime_config(%State{} = state) do
     %{
