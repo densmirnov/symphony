@@ -659,6 +659,11 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert Config.linear_api_token() == nil
     assert Config.linear_project_slug() == nil
     assert Config.workspace_root() == Path.join(System.tmp_dir!(), "symphony_workspaces")
+    assert Config.state_enabled?() == false
+
+    assert Config.state_path() ==
+             Path.join(Path.join(System.tmp_dir!(), "symphony_workspaces"), ".symphony_state.json")
+
     assert Config.max_concurrent_agents() == 10
     assert Config.codex_command() == "codex app-server"
 
@@ -745,6 +750,18 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert Config.observability_render_interval_ms() == 16
     assert Config.server_port() == nil
     assert Config.server_host() == "123"
+    assert Config.state_enabled?() == false
+
+    assert Config.state_path() ==
+             Path.join(Path.join(System.tmp_dir!(), "symphony_workspaces"), ".symphony_state.json")
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      state_enabled: true,
+      state_path: "/tmp/symphony-state-test.json"
+    )
+
+    assert Config.state_enabled?() == true
+    assert Config.state_path() == "/tmp/symphony-state-test.json"
 
     write_workflow_file!(Workflow.workflow_file_path(), codex_approval_policy: "")
 
